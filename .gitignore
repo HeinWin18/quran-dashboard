@@ -1,0 +1,16 @@
+.env
+__pycache__/
+*.py[cod]
+.venv/
+.quran_dashboard/
+import_backups/
+import_previews/
+.calendar_build/
+venv/
+.pytest_cache/
+.env.*
+!.env.example
+
+outputs/
+import_data/
+outputs/

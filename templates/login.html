@@ -1,0 +1,7 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in · Quran Club</title><link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet"><link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
+</head>
+<body class="login-page"><main class="login-card"><div class="brand-mark large">ق</div><p class="eyebrow">RANCHO MASJID QURAN CLUB</p><h1>Welcome back</h1><p class="muted">Sign in to manage recitations and members.</p>{% if error %}<div class="alert">{{ error }}</div>{% endif %}<form method="post" action="{{ url_for('login_submit') }}"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><label for="username">Username</label><input id="username" name="username" autocomplete="username" required autofocus><label for="password">Password</label><input id="password" name="password" type="password" autocomplete="current-password" required><button class="button primary full" type="submit">Sign in <span>→</span></button></form><p class="login-foot">Private organizer access</p></main></body></html>

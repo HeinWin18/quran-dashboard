@@ -11,3 +11,4 @@
 .reminder-group-head{display:flex;justify-content:space-between;align-items:center;gap:12px}.archive-result{padding:10px 12px;margin:5px 0 10px;border-radius:8px;background:var(--green-soft);color:var(--green);font-size:12px;font-weight:600}.button:disabled{opacity:.55;cursor:not-allowed}
 @media(max-width:650px){.reminder-group{padding:8px 15px 12px}}
 @media(max-width:650px){.reminder-group-head{align-items:flex-start;flex-direction:column}.reminder-group-head .button{width:100%}}
+.follow-up-member-main{flex:1;min-width:0}.follow-up-readings{display:grid;gap:6px;margin:8px 0 0 40px}.follow-up-reading{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid #f0f2f0;padding-top:6px}.follow-up-reading .action-button:disabled{color:#87928c;cursor:default;text-decoration:none}@media(max-width:650px){.follow-up-readings{margin-left:37px}.follow-up-reading{align-items:flex-start}}

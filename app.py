@@ -15,6 +15,7 @@ from functools import wraps
 from urllib.parse import quote, urlsplit
 
 import certifi
+import requests
 from bson import ObjectId
 from dotenv import load_dotenv
 from flask import Flask, abort, jsonify, redirect, render_template, request, send_file, session, url_for
@@ -202,7 +203,6 @@ def parse_assignment_range(data):
 
 BASELINE_DATE = date(2026, 11, 18)
 RANGE_FIELDS = ("startSurah", "startAyah", "endSurah", "endAyah")
-VERIFIED_SHARED_FULL_JUZ = frozenset({17})
 
 
 def rotate_juz(base_juz, day_offset):
@@ -282,7 +282,7 @@ def build_generation_plan(templates, active_member_ids, target_date):
     return plan, warnings
 
 
-def build_portioned_generation_plan(member_templates, active_member_ids, target_date, juz_template_docs, portion_docs, allow_shared_full_juz=()):
+def build_portioned_generation_plan(member_templates, active_member_ids, target_date, juz_template_docs, portion_docs):
     """Generate member assignments using explicit Juz -> portion references.
 
     Every member assigned a Juz references that Juz's verified portions. A Juz
@@ -291,10 +291,6 @@ def build_portioned_generation_plan(member_templates, active_member_ids, target_
     """
     offset = (target_date - BASELINE_DATE).days
     parents = {doc["juz"]: doc for doc in juz_template_docs}
-    # The established row-15 pair may share the complete verified Juz 17
-    # range. Other shared assignments still require an explicit per-call
-    # confirmation so a single portion is never duplicated by assumption.
-    allowed_shared_full_juz = VERIFIED_SHARED_FULL_JUZ | set(allow_shared_full_juz)
     portions_by_juz = {}
     for portion in portion_docs:
         portions_by_juz.setdefault(portion["juz"], []).append(portion)
@@ -305,10 +301,9 @@ def build_portioned_generation_plan(member_templates, active_member_ids, target_
     missing_members = len(active_member_ids - {t.get("memberId") for t in baseline})
     if missing_members:
         warnings.append(f"Skipped {missing_members} active member(s) without a Nov. 18 baseline assignment.")
-    # A single whole-Juz portion cannot safely be assigned to two people as
-    # separate readings, and there is no verified split unless the source has
-    # explicit member-bound portions. Keep the date ungenerated until Basem
-    # confirms the sharing rule instead of duplicating endpoints.
+    # A repeated Juz may share one portion only when that portion is the
+    # complete verified Juz range. Multiple verified portions remain attached
+    # individually to the corresponding member assignments.
     recipients_by_juz = {}
     for source in baseline:
         recipients_by_juz.setdefault(rotate_juz(source["juz"], offset), []).append(source)
@@ -318,9 +313,8 @@ def build_portioned_generation_plan(member_templates, active_member_ids, target_
         if len(recipients) > 1 and len(portions) == 1:
             parent = parents.get(target_juz)
             portion = portions[0]
-            same_slot = len({source_slot(row.get("sourceRow"))[0] for row in recipients}) == 1
             complete_range = bool(parent) and all(parent.get(field) == portion.get(field) for field in RANGE_FIELDS)
-            if target_juz in allowed_shared_full_juz and same_slot and complete_range:
+            if complete_range:
                 continue
             blocked_juz.add(target_juz)
             warnings.append(
@@ -379,6 +373,28 @@ def completion_change_for_assignment(status, assignment, now=None, reported_via=
     raise ValueError("Status must be pending or completed.")
 
 
+def shared_juz_assignments(item):
+    """Return all member records for this date's shared Juz."""
+    group = list(assignments.find({"date": item["date"], "juz": item["juz"]}))
+    return group or [item]
+
+
+def update_shared_juz_status(item, changes):
+    group = shared_juz_assignments(item)
+    ids = [row["_id"] for row in group]
+    if client is None:
+        result = assignments.update_many({"_id": {"$in": ids}}, {"$set": changes})
+    else:
+        with client.start_session() as mongo_session:
+            with mongo_session.start_transaction():
+                result = assignments.update_many({"_id": {"$in": ids}}, {"$set": changes}, session=mongo_session)
+    return result, group
+
+
+def count_status_juz(items, status):
+    return len({(item.get("date"), item.get("juz")) for item in items if item.get("status") == status})
+
+
 def issue_completion_token(assignment):
     nonce = assignment.get("completionLinkNonce")
     if not nonce:
@@ -388,6 +404,33 @@ def issue_completion_token(assignment):
         nonce = assignment.get("completionLinkNonce") or nonce
     serializer = URLSafeSerializer(app.config["SECRET_KEY"], salt="quran-dashboard-personal-completion-v1")
     return serializer.dumps({"assignmentId": str(assignment["_id"]), "memberId": str(assignment["memberId"]), "nonce": nonce})
+
+
+def persist_daily_calendar(target):
+    day = datetime.combine(target, time.min, tzinfo=timezone.utc)
+    if calendar_already_exists(assignments.count_documents({"date": day}), calendar_runs.find_one({"date": day})):
+        return {"created": False}
+    templates = list(schedule_templates.find({"templateDate": datetime.combine(BASELINE_DATE, time.min, tzinfo=timezone.utc)}))
+    canonical_juz = list(juz_templates.find({}))
+    canonical_portions = list(reading_portions.find({}))
+    active_ids = {m["_id"] for m in members.find({"active": True}, {"_id": 1})}
+    plan, warnings = build_portioned_generation_plan(templates, active_ids, target, canonical_juz, canonical_portions)
+    if not plan:
+        return {"created": False, "error": "No active members have a verified November 18 baseline.", "status": 409}
+    expected_assignments = sum(1 for template in templates if template.get("memberId") in active_ids)
+    blocking_warnings = [warning for warning in warnings if not warning.startswith("Skipped ")]
+    if blocking_warnings or len(plan) != expected_assignments:
+        details = "\n".join(f"• {warning}" for warning in (blocking_warnings or warnings))
+        return {"created": False,
+                "error": "Calendar not generated because the verified schedule is incomplete or ambiguous." + ("\n" + details if details else ""),
+                "status": 422}
+    record = {"date": day, "generatedAt": datetime.now(timezone.utc), "assignmentCount": len(plan), "warnings": warnings}
+    with client.start_session() as mongo_session:
+        with mongo_session.start_transaction():
+            assignments.insert_many(plan, session=mongo_session)
+            calendar_runs.insert_one(record, session=mongo_session)
+    return {"created": True, "date": target.isoformat(), "assignmentsCreated": len(plan),
+            "assignmentSlots": len({p["slotNumber"] for p in plan}), "warnings": warnings}
 
 
 def run_daily_review(now=None):
@@ -417,7 +460,11 @@ def run_daily_review(now=None):
                     "copiedAt": None, "whatsappOpenedAt": None, "resolvedAt": None}
         result = reminders.update_one({"assignmentId": item["_id"]}, {"$setOnInsert": reminder}, upsert=True)
         prepared += int(result.upserted_id is not None)
-    return {"overdue": transitioned, "reminders": prepared}
+    calendar_result = persist_daily_calendar(local_now.date())
+    if calendar_result.get("error"):
+        app.logger.warning("Daily calendar was not generated: %s", calendar_result["error"])
+    return {"overdue": transitioned, "reminders": prepared,
+            "calendarCreated": bool(calendar_result.get("created"))}
 
 
 def start_daily_review_scheduler():
@@ -552,16 +599,49 @@ def dashboard_data():
         return jsonify(date=day.date().isoformat(), totalMembers=active_count,
                        assignedMembers=assigned_member_count,
                        assignmentSlots=len({assignment_slot_key(a) for a in day_assignments}),
-                       completed=sum(a["status"] == "completed" for a in day_assignments),
-                       completedLate=sum(a["status"] == "completed_late" for a in day_assignments),
-                       overdue=sum(a["status"] == "overdue" for a in day_assignments),
-                       pending=sum(a["status"] == "pending" for a in day_assignments),
+                       completed=count_status_juz(day_assignments, "completed"),
+                       completedLate=count_status_juz(day_assignments, "completed_late"),
+                       overdue=count_status_juz(day_assignments, "overdue"),
+                       pending=count_status_juz(day_assignments, "pending"),
                        assignments=[public_assignment(a) for a in day_assignments])
     except ValueError as exc:
         return api_error(str(exc))
     except PyMongoError:
         app.logger.exception("Dashboard query failed")
         return api_error("Could not load dashboard data.", 503)
+
+
+@app.get("/api/follow-up")
+@login_required
+def follow_up_members():
+    if not mongo_ready(): return api_error("Database is unavailable.", 503)
+    try:
+        grouped = {}
+        reminder_rows = {row["assignmentId"]: row for row in reminders.find({})} if reminders is not None else {}
+        for item in assignments.find({"status": "overdue"}).sort("date", ASCENDING):
+            reminder = reminder_rows.get(item["_id"])
+            if reminder and reminder.get("queueStatus") == "archived":
+                continue
+            member_id = item["memberId"]
+            row = grouped.get(member_id)
+            if row is None:
+                member = members.find_one({"_id": member_id}) or {}
+                row = grouped[member_id] = {"memberName": member.get("name", "Inactive member"),
+                                            "missedDates": set(), "missedReadings": []}
+            raw_date = item.get("date")
+            missed_date = raw_date.date() if isinstance(raw_date, datetime) else raw_date
+            row["missedDates"].add(missed_date.isoformat())
+            row["missedReadings"].append({"assignmentId": str(item["_id"]), "date": missed_date.isoformat(),
+                                          "juz": item.get("juz"),
+                                          "whatsappSent": bool(reminder and reminder.get("deliveryStatus") == "sent")})
+        result = [{"memberName": row["memberName"], "missedDates": sorted(row["missedDates"]),
+                   "missedReadings": sorted(row["missedReadings"], key=lambda reading: (reading["date"], reading["juz"]))}
+                  for row in grouped.values()]
+        result.sort(key=lambda row: row["memberName"].casefold())
+        return jsonify(members=result)
+    except PyMongoError:
+        app.logger.exception("Follow-up list query failed")
+        return api_error("Could not load members to follow up.", 503)
 
 
 @app.get("/api/members")
@@ -701,11 +781,24 @@ def update_assignment(assignment_id):
         if not changes: return api_error("No valid changes supplied.")
         update_doc = {"$set": changes}
         if unset_fields: update_doc["$unset"] = unset_fields
-        result = assignments.update_one({"_id": ObjectId(assignment_id)}, update_doc)
+        shared_group = []
+        if "status" in data:
+            status_fields = {key: value for key, value in changes.items()
+                             if key in {"status", "completedAt", "reportedVia", "overdueAt"}}
+            result, shared_group = update_shared_juz_status(current, status_fields)
+            other_changes = {key: value for key, value in changes.items() if key not in status_fields}
+            if other_changes or unset_fields:
+                individual_update = {}
+                if other_changes: individual_update["$set"] = other_changes
+                if unset_fields: individual_update["$unset"] = unset_fields
+                assignments.update_one({"_id": ObjectId(assignment_id)}, individual_update)
+        else:
+            result = assignments.update_one({"_id": ObjectId(assignment_id)}, update_doc)
         if not result.matched_count: return api_error("Assignment not found.", 404)
         item = assignments.find_one({"_id": ObjectId(assignment_id)})
+        if not shared_group: shared_group = [item]
         if reminders is not None and item.get("status") in ("completed", "completed_late"):
-            reminders.update_one({"assignmentId": item["_id"]}, {"$set": {"status": item["status"], "preparationStatus": "resolved", "resolvedAt": datetime.now(timezone.utc)}})
+            reminders.update_many({"assignmentId": {"$in": [row["_id"] for row in shared_group]}}, {"$set": {"status": item["status"], "preparationStatus": "resolved", "resolvedAt": datetime.now(timezone.utc)}})
         elif reminders is not None and item.get("status") == "overdue":
             reminders.update_one({"assignmentId": item["_id"]}, {"$set": {"status": "prepared", "preparationStatus": "prepared", "resolvedAt": None}})
         member = members.find_one({"_id": item["memberId"]})
@@ -755,32 +848,12 @@ def generate_calendar():
         if not isinstance(target_raw, str): return api_error("Date must use YYYY-MM-DD format.")
         target = date.fromisoformat(target_raw)
         if target < BASELINE_DATE: return api_error("Select November 18, 2026 or a later date.")
-        share_full_juz = data.get("shareFullJuz", [])
-        if not isinstance(share_full_juz, list) or any(isinstance(juz, bool) or not isinstance(juz, int) or not 1 <= juz <= 30 for juz in share_full_juz):
-            return api_error("shareFullJuz must be a list of verified Juz numbers from 1 to 30.")
-        day = datetime.combine(target, time.min, tzinfo=timezone.utc)
-        if calendar_already_exists(assignments.count_documents({"date": day}), calendar_runs.find_one({"date": day})):
+        result = persist_daily_calendar(target)
+        if result.get("status"):
+            return api_error(result["error"], result["status"])
+        if not result.get("created"):
             return api_error("A calendar already exists for this date. Existing readings were left unchanged.", 409)
-        templates = list(schedule_templates.find({"templateDate": datetime.combine(BASELINE_DATE, time.min, tzinfo=timezone.utc)}))
-        canonical_juz = list(juz_templates.find({}))
-        canonical_portions = list(reading_portions.find({}))
-        active_ids = {m["_id"] for m in members.find({"active": True}, {"_id": 1})}
-        plan, warnings = build_portioned_generation_plan(templates, active_ids, target, canonical_juz, canonical_portions, set(share_full_juz))
-        if not plan: return api_error("No active members have a verified November 18 baseline.", 409)
-        expected_assignments = sum(1 for template in templates if template.get("memberId") in active_ids)
-        blocking_warnings = [warning for warning in warnings if not warning.startswith("Skipped ")]
-        if blocking_warnings or len(plan) != expected_assignments:
-            details = "\n".join(f"• {warning}" for warning in (blocking_warnings or warnings))
-            return api_error("Calendar not generated because the verified schedule is incomplete or ambiguous." + ("\n" + details if details else ""), 422)
-        record = {"date": day, "generatedAt": datetime.now(timezone.utc), "assignmentCount": len(plan),
-                  "warnings": warnings, "sharedFullJuz": share_full_juz}
-        # A duplicate-key race is rejected by the unique date indexes. No historical record is updated.
-        with client.start_session() as mongo_session:
-            with mongo_session.start_transaction():
-                assignments.insert_many(plan, session=mongo_session)
-                calendar_runs.insert_one(record, session=mongo_session)
-        return jsonify(ok=True, date=target.isoformat(), assignmentsCreated=len(plan),
-                       assignmentSlots=len({p["slotNumber"] for p in plan}), warnings=warnings), 201
+        return jsonify(ok=True, **{key: value for key, value in result.items() if key != "created"}), 201
     except ValueError:
         return api_error("Date must use YYYY-MM-DD format.")
     except PyMongoError:
@@ -1054,8 +1127,158 @@ def list_reminders():
 
 
 def build_reminder_message(member_name, assignment_day, juz, completion_link):
-    return (f"Assalamu Alaikum {member_name}, just a gentle reminder about your Quran reading assignment for {assignment_day.strftime('%B')} {assignment_day.day}, {assignment_day.year}, Juz {juz}. "
-            f"When you have a moment, please complete your reading and update your status here: {completion_link}. JazakAllahu Khairan.")
+    values = dict(reminder_template_parameters(member_name, assignment_day, juz, completion_link))
+    name, juz_value, date_label, link = (values[key] for key in ("member_name", "juz_number", "assignment_date", "completion_link"))
+    return (f"Assalamu Alaikum {name}, just a gentle reminder about your Quran reading assignment for {date_label}, Juz {juz_value}. "
+            f"When you have a moment, please complete your reading and update your status here: {link}. JazakAllahu Khairan.")
+
+
+def reminder_template_parameters(member_name, assignment_day, juz, completion_link):
+    date_label = f"{assignment_day.strftime('%B')} {assignment_day.day}, {assignment_day.year}"
+    return [("member_name", member_name), ("juz_number", str(juz)),
+            ("assignment_date", date_label), ("completion_link", completion_link)]
+
+
+def whatsapp_cloud_settings(message_type):
+    phone_number_id = os.getenv("WHATSAPP_PHONE_NUMBER_ID", "").strip()
+    access_token = os.getenv("WHATSAPP_ACCESS_TOKEN", "").strip()
+    assignment_template = os.getenv("WHATSAPP_ASSIGNMENT_TEMPLATE_NAME", os.getenv("WHATSAPP_TEMPLATE_NAME", "quran_reading_reminder")).strip()
+    overdue_template = os.getenv("WHATSAPP_OVERDUE_TEMPLATE_NAME", "").strip()
+    template_name = assignment_template if message_type == "assignment" else overdue_template
+    language = os.getenv("WHATSAPP_TEMPLATE_LANGUAGE", "en_US").strip()
+    version = os.getenv("WHATSAPP_API_VERSION", "v27.0").strip()
+    if not phone_number_id or not access_token:
+        raise ValueError("WhatsApp Cloud API is not configured. Set WHATSAPP_PHONE_NUMBER_ID and WHATSAPP_ACCESS_TOKEN.")
+    if not re.fullmatch(r"\d+", phone_number_id):
+        raise ValueError("WHATSAPP_PHONE_NUMBER_ID must contain digits only.")
+    if not template_name:
+        raise ValueError("Set WHATSAPP_OVERDUE_TEMPLATE_NAME to a separately approved Meta template for overdue follow-ups." if message_type == "overdue" else "Set WHATSAPP_ASSIGNMENT_TEMPLATE_NAME to the approved Meta assignment template.")
+    if not re.fullmatch(r"[a-z0-9_]{1,512}", template_name):
+        raise ValueError("The configured WhatsApp template name is invalid.")
+    if message_type == "overdue" and assignment_template == overdue_template:
+        raise ValueError("Assignment and overdue messages must use distinct approved Meta templates.")
+    if not re.fullmatch(r"[a-z]{2,3}(?:_[A-Z]{2})?", language):
+        raise ValueError("WHATSAPP_TEMPLATE_LANGUAGE must be a language code such as en_US.")
+    if not re.fullmatch(r"v\d+\.\d+", version):
+        raise ValueError("WHATSAPP_API_VERSION must look like v27.0.")
+    return phone_number_id, access_token, template_name, language, version
+
+
+@app.post("/api/assignments/<assignment_id>/whatsapp")
+@login_required
+def send_whatsapp_reminder(assignment_id):
+    if not mongo_ready(): return api_error("Database is unavailable.", 503)
+    try:
+        assignment_oid = ObjectId(assignment_id)
+        data = request_json_object()
+        if data is None: return api_error("Request body must be a JSON object.")
+        message_type = data.get("messageType", "overdue")
+        if message_type not in {"assignment", "overdue"}:
+            return api_error("messageType must be assignment or overdue.")
+        assignment = assignments.find_one({"_id": assignment_oid})
+        if not assignment: return api_error("Assignment not found.", 404)
+        required_status = "pending" if message_type == "assignment" else "overdue"
+        if assignment.get("status") != required_status:
+            return api_error("Assignment messages are only available for pending readings." if message_type == "assignment" else "Follow-up messages are only available for overdue readings.", 409)
+        member = members.find_one({"_id": assignment["memberId"]})
+        if not member: return api_error("Member not found.", 404)
+        try:
+            phone = normalize_phone(member.get("phone"))
+        except ValueError as exc:
+            return api_error(str(exc))
+        if not phone: return api_error("Add this member's phone number before sending a WhatsApp reminder.", 400)
+        try:
+            phone_number_id, access_token, template_name, language, version = whatsapp_cloud_settings(message_type)
+        except ValueError as exc:
+            return api_error(str(exc), 503)
+        public_base = urlsplit(app.config.get("PUBLIC_BASE_URL", ""))
+        if public_base.scheme != "https" or not public_base.netloc:
+            return api_error("Set PUBLIC_BASE_URL to the live HTTPS domain before sending WhatsApp reminders.", 503)
+
+        reminder = reminders.find_one({"assignmentId": assignment_oid})
+        if message_type == "overdue" and reminder and reminder.get("queueStatus") == "archived":
+            return api_error("This reminder was archived from the follow-up list.", 409)
+        delivery_field = "deliveryStatus" if message_type == "overdue" else "assignmentDeliveryStatus"
+        sent_at_field = "sentAt" if message_type == "overdue" else "assignmentSentAt"
+        message_id_field = "whatsappMessageId" if message_type == "overdue" else "assignmentWhatsAppMessageId"
+        if reminder and reminder.get(delivery_field) == "sent":
+            return jsonify(ok=True, alreadySent=True, deliveryStatus="sent"), 200
+
+        completion_token = issue_completion_token(assignment)
+        completion_link = public_url("personal_completion", token=completion_token)
+        if not completion_link.startswith("https://"):
+            return api_error("The personal completion link must use HTTPS.", 503)
+        assignment_day = assignment.get("date")
+        if isinstance(assignment_day, datetime): assignment_day = assignment_day.date()
+        elif isinstance(assignment_day, str): assignment_day = date.fromisoformat(assignment_day[:10])
+        now = datetime.now(timezone.utc)
+        if not reminder:
+            member_name = member.get("name", "Member")
+            reminder_doc = {"assignmentId": assignment_oid, "memberId": member["_id"],
+                "assignmentDate": assignment["date"], "status": "prepared", "preparationStatus": "prepared",
+                "deliveryStatus": "not_sent", "sentAt": None, "preparedAt": now,
+                "completionToken": completion_token, "memberNameSnapshot": member_name,
+                "copiedAt": None, "whatsappOpenedAt": None, "resolvedAt": None}
+            reminders.update_one({"assignmentId": assignment_oid}, {"$setOnInsert": reminder_doc}, upsert=True)
+            reminder = reminders.find_one({"assignmentId": assignment_oid})
+        if not reminder:
+            return api_error("Could not prepare the reminder record.", 503)
+        if reminder.get(delivery_field) == "sent":
+            return jsonify(ok=True, alreadySent=True, deliveryStatus="sent"), 200
+
+        named_parameters = reminder_template_parameters(member.get("name", "Member"), assignment_day,
+                                                        assignment["juz"], completion_link)
+        payload = {"messaging_product": "whatsapp", "recipient_type": "individual",
+            "to": phone[1:], "type": "template",
+            "template": {"name": template_name, "language": {"code": language},
+                "components": [{"type": "body", "parameters": [
+                    {"type": "text", "parameter_name": name, "text": value}
+                    for name, value in named_parameters]}]}}
+        url = f"https://graph.facebook.com/{version}/{phone_number_id}/messages"
+        try:
+            response = requests.post(url, headers={"Authorization": f"Bearer {access_token}",
+                "Content-Type": "application/json"}, json=payload, timeout=20)
+        except requests.RequestException:
+            app.logger.warning("WhatsApp Cloud API request failed for assignment %s", assignment_oid)
+            return api_error("WhatsApp could not be reached. The reminder was not marked as sent.", 502)
+        try:
+            response_data = response.json()
+        except ValueError:
+            response_data = {}
+        if not isinstance(response_data, dict):
+            response_data = {}
+        if not 200 <= response.status_code < 300:
+            api_error_data = response_data.get("error") or {}
+            error_code = api_error_data.get("code") if isinstance(api_error_data, dict) else None
+            if response.status_code == 401 or error_code == 190:
+                return api_error("WhatsApp rejected the access token. Check or renew WHATSAPP_ACCESS_TOKEN; the message was not sent.", 502)
+            detail = (api_error_data.get("message") if isinstance(api_error_data, dict) else None) or "Meta rejected the message."
+            return api_error(f"WhatsApp did not accept the {message_type} message: {str(detail)[:300]}", 502)
+        messages = response_data.get("messages") or []
+        message_id = messages[0].get("id") if messages and isinstance(messages[0], dict) else None
+        if not message_id:
+            return api_error("WhatsApp returned no message ID. The reminder was not marked as sent.", 502)
+
+        send_query = {"_id": reminder["_id"], delivery_field: {"$ne": "sent"}}
+        if message_type == "overdue": send_query["queueStatus"] = {"$ne": "archived"}
+        updates = {delivery_field: "sent", sent_at_field: now, message_id_field: message_id,
+                   f"{message_type}SentVia": "whatsapp_cloud_api"}
+        if message_type == "overdue":
+            updates.update(status="sent", sentAt=now, sentVia="whatsapp_cloud_api",
+                           messageSnapshot=build_reminder_message(member.get("name", "Member"), assignment_day,
+                                                                  assignment["juz"], completion_link),
+                           preparationStatus="prepared")
+        result = reminders.update_one(send_query, {"$set": updates})
+        if not result.matched_count:
+            app.logger.error("WhatsApp accepted assignment %s but its reminder record could not be updated", assignment_oid)
+            return api_error("WhatsApp accepted the message, but its send status could not be saved. Check the reminder record before retrying.", 503)
+        return jsonify(ok=True, alreadySent=False, messageType=message_type, deliveryStatus="sent",
+                       acceptedByWhatsApp=True, messageId=message_id), 200
+    except ValueError:
+        return api_error("Invalid assignment ID or assignment date.")
+    except PyMongoError:
+        app.logger.exception("WhatsApp reminder could not be recorded")
+        return api_error("Could not prepare or record the WhatsApp reminder.", 503)
 
 
 def archive_older_overdue_reminders(now=None, archived_by="admin"):
@@ -1160,7 +1383,9 @@ def create_completion_links():
                 nonce = item.get("completionLinkNonce") or nonce
             token = serializer.dumps({"assignmentId": str(item["_id"]), "memberId": str(item["memberId"]), "nonce": nonce})
             member = members.find_one({"_id": item["memberId"]})
-            links.append({"memberName": member["name"] if member else "Inactive member", "juz": item["juz"], "link": public_url("personal_completion", token=token)})
+            links.append({"assignmentId": str(item["_id"]), "memberName": member["name"] if member else "Inactive member",
+                          "phone": member.get("phone") if member else None, "juz": item["juz"],
+                          "link": public_url("personal_completion", token=token)})
         return jsonify(links=links)
     except ValueError as exc: return api_error(str(exc))
     except PyMongoError:
@@ -1186,6 +1411,7 @@ def personal_completion(token):
     if not member: abort(404)
     raw_date = item.get("date")
     assignment_id = item["_id"]
+    assignment_juz = item.get("juz")
     completion_nonce = item.get("completionLinkNonce")
     item["dateLabel"] = raw_date.strftime("%B %d, %Y") if isinstance(raw_date, datetime) else str(raw_date)[:10]
     item["memberName"] = member.get("name", "Member")
@@ -1204,8 +1430,18 @@ def personal_completion(token):
         try: changes = completion_change_for_assignment("completed", item, reported_via="personal_link")
         except ValueError as exc: return render_template("personal_completion.html", member=member, item=item, token=token, error=str(exc), csrf_token=csrf_token()), 400
         item_id = assignment_id
-        result = assignments.update_one({"_id": item_id, "memberId": ObjectId(item["memberId"]),
-            "completionLinkNonce": completion_nonce, "status": {"$in": ["pending", "overdue"]}}, {"$set": changes})
+        linked_assignment = assignments.find_one({"_id": item_id, "memberId": ObjectId(item["memberId"]),
+            "completionLinkNonce": completion_nonce, "status": {"$in": ["pending", "overdue"]}})
+        if not linked_assignment:
+            latest = assignments.find_one({"_id": item_id, "memberId": ObjectId(item["memberId"]), "completionLinkNonce": completion_nonce})
+            if latest and latest.get("status") in ("completed", "completed_late"):
+                latest["memberName"] = member.get("name", "Member")
+                latest["dateLabel"] = raw_date.strftime("%B %d, %Y") if isinstance(raw_date, datetime) else str(raw_date)[:10]
+                return render_template("personal_completion.html", member=member, item=public_assignment(latest), token=token,
+                    saved=True, already_completed=True, csrf_token=csrf_token())
+            abort(409)
+        result, shared_group = update_shared_juz_status(
+            {"date": raw_date, "juz": assignment_juz}, changes)
         if not result.matched_count:
             latest = assignments.find_one({"_id": item_id, "memberId": ObjectId(item["memberId"]), "completionLinkNonce": completion_nonce})
             if latest and latest.get("status") in ("completed", "completed_late"):
@@ -1215,7 +1451,7 @@ def personal_completion(token):
                     saved=True, already_completed=True, csrf_token=csrf_token())
             abort(409)
         if reminders is not None:
-            reminders.update_one({"assignmentId": item_id}, {"$set": {"status": changes["status"],
+            reminders.update_many({"assignmentId": {"$in": [row["_id"] for row in shared_group]}}, {"$set": {"status": changes["status"],
                 "preparationStatus": "resolved", "resolvedAt": datetime.now(timezone.utc)}})
         item = assignments.find_one({"_id": item_id, "memberId": ObjectId(item["memberId"])})
         if not item: abort(404)

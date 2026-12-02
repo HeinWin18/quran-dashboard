@@ -1,6 +1,6 @@
 (() => {
   const $ = (s) => document.querySelector(s);
-  const state = { date: document.body.dataset.today, filter: 'all', assignments: [], members: [], reminders: [] };
+  const state = { date: document.body.dataset.today, filter: 'all', assignments: [], members: [] };
   const esc = (value) => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
   async function api(url, options = {}) {
     const response = await fetch(url, { ...options, headers: { ...(options.body && !(options.body instanceof FormData) ? {'Content-Type':'application/json'} : {}), 'X-CSRF-Token': document.querySelector('meta[name=csrf-token]')?.content || '', ...options.headers } });
@@ -75,7 +75,7 @@
   $('#assignment-rows').addEventListener('click', async e => {
     const toggle = e.target.closest('[data-toggle]'); const edit = e.target.closest('[data-edit]');
     try {
-      if (toggle) { const status = ['completed','completed_late'].includes(toggle.dataset.status) ? 'pending' : 'completed'; await api(`/api/assignments/${toggle.dataset.toggle}`, {method:'PATCH', body:JSON.stringify({status})}); await loadDashboard(); toast(status === 'completed' ? 'Reading marked complete.' : 'Reading marked pending.'); }
+      if (toggle) { const status = ['completed','completed_late'].includes(toggle.dataset.status) ? 'pending' : 'completed'; await api(`/api/assignments/${toggle.dataset.toggle}`, {method:'PATCH', body:JSON.stringify({status})}); await loadDashboard(); await loadFollowUp(); toast(status === 'completed' ? 'Reading marked complete.' : 'Reading marked pending.'); }
       if (edit) { const item = state.assignments.find(a => a.id === edit.dataset.edit); clearAssignmentForm(); $('#assignment-form').dataset.editId = item.id; $('#assignment-modal-title').textContent = 'Edit assignment'; $('#assign-member').value = item.memberId; $('#assign-member').disabled = true; $('#assign-juz').value = item.juz; $('#start-surah').value = item.startSurah ?? ''; $('#start-ayah').value = item.startAyah ?? ''; $('#end-surah').value = item.endSurah ?? ''; $('#end-ayah').value = item.endAyah ?? ''; if ((item.readingPortions || []).length > 1) { toast('This assignment has multiple portions; edit each portion in its Juz template.'); return; } $('#assign-date').value = item.date.slice(0,10); modal('assignment-modal', true); }
     } catch (error) { toast(error.message); }
   });
@@ -92,44 +92,46 @@
   });
   $('#member-form').addEventListener('submit', async e => { e.preventDefault(); const button = e.submitter; button.disabled = true; $('#member-error').textContent = ''; try { const id=e.currentTarget.dataset.editId; if(id) await api(`/api/members/${id}`,{method:'PATCH',body:JSON.stringify({name:$('#member-name').value.trim(),phone:$('#member-phone').value.trim()})}); else await api('/api/members',{method:'POST',body:JSON.stringify({name:$('#member-name').value.trim(),phone:$('#member-phone').value.trim()})}); modal('member-modal',false); await loadMembers(); await loadDashboard(); toast(id ? 'Member updated.' : 'Member added.'); } catch (error) { $('#member-error').textContent = error.message; } finally { button.disabled = false; } });
   $('#member-list').addEventListener('click', async e => { const edit=e.target.closest('[data-edit-member]'); if(edit){const member=state.members.find(m=>m.id===edit.dataset.editMember); $('#member-error').textContent=''; $('#member-name').value=member.name; $('#member-phone').value=member.phone||''; $('#member-modal-title').textContent='Edit member'; $('#member-form').dataset.editId=member.id; modal('member-modal',true); return;} const button = e.target.closest('[data-deactivate]'); if (!button) return; if (!confirm('Deactivate this member? Existing assignment history will be kept.')) return; try { await api(`/api/members/${button.dataset.deactivate}`,{method:'PATCH',body:JSON.stringify({active:false})}); await loadMembers(); await loadDashboard(); toast('Member deactivated.'); } catch (error) { toast(error.message); } });
-  $('#generate-calendar').addEventListener('click', async e => { const b=e.currentTarget; b.disabled=true; $('#calendar-message').classList.add('hidden'); try { let d; try { d=await api('/api/calendar/generate',{method:'POST',body:JSON.stringify({date:state.date})}); } catch(error) { const testSharedJuz16=state.date==='2026-11-28' && error.message.includes('Juz 16 is assigned to 2 members but has one complete reading portion'); if(!testSharedJuz16 || !confirm('Use the verified complete Juz 16 range as one shared reading for both members? No portion will be split.')) throw error; d=await api('/api/calendar/generate',{method:'POST',body:JSON.stringify({date:state.date,shareFullJuz:[16]})}); } $('#calendar-message').textContent=`Created ${d.assignmentsCreated} individual assignments in ${d.assignmentSlots} slots.${d.warnings.length ? ' Notes: '+d.warnings.join(' ') : ''}`; $('#calendar-message').classList.remove('hidden'); toast('Calendar generated.'); await loadDashboard(); } catch(error){ $('#calendar-message').textContent=error.message; $('#calendar-message').classList.remove('hidden'); } finally { b.disabled=false; } });
+  $('#generate-calendar').addEventListener('click', async e => { const b=e.currentTarget; b.disabled=true; $('#calendar-message').classList.add('hidden'); try { const d=await api('/api/calendar/generate',{method:'POST',body:JSON.stringify({date:state.date})}); $('#calendar-message').textContent=`Created ${d.assignmentsCreated} individual assignments in ${d.assignmentSlots} slots.${d.warnings.length ? ' Notes: '+d.warnings.join(' ') : ''}`; $('#calendar-message').classList.remove('hidden'); toast('Calendar generated.'); await loadDashboard(); } catch(error){ $('#calendar-message').textContent=error.message; $('#calendar-message').classList.remove('hidden'); } finally { b.disabled=false; } });
   $('#export-calendar').addEventListener('click',()=>{ location.href=`/api/calendar.xlsx?date=${encodeURIComponent(state.date)}`; });
   $('#whatsapp-announcement').addEventListener('click',async()=>{try{const d=await api(`/api/announcement?date=${encodeURIComponent(state.date)}`);$('#announcement-text').value=d.text;modal('announcement-modal',true);}catch(e){toast(e.message);}});
   $('#copy-announcement').addEventListener('click',async()=>{try{await navigator.clipboard.writeText($('#announcement-text').value);toast('Announcement copied. Paste it into WhatsApp.');}catch(e){$('#announcement-text').select();document.execCommand('copy');toast('Announcement copied. Paste it into WhatsApp.');}});
-  $('#personal-links').addEventListener('click',async()=>{try{const d=await api('/api/completion-links',{method:'POST',body:JSON.stringify({date:state.date})});$('#links-list').innerHTML=d.links.map(x=>`<div class="member-row"><div>${esc(x.memberName)} · Juz ${esc(x.juz)}</div><button class="action-button" data-copy-link="${esc(x.link)}">Copy link</button></div>`).join('')||'<div class="empty">No assignments for this date.</div>';modal('links-modal',true);}catch(e){toast(e.message);}});
-  $('#links-list').addEventListener('click',async e=>{const b=e.target.closest('[data-copy-link]');if(!b)return;try{await navigator.clipboard.writeText(b.dataset.copyLink);toast('Personal link copied.');}catch(e){toast('Could not copy link.');}});
-  async function loadReminders() {
-    const renderOverdue = (items, container) => {
-      container.innerHTML = items.length ? items.map(r => `<article class="reminder-row"><div><strong class="reminder-date">Assignment date: ${esc(r.assignmentDate)}</strong><div class="person"><span class="person-avatar">${esc(r.memberName.slice(0,1).toUpperCase())}</span>${esc(r.memberName)} · Juz ${esc(r.juz)}</div><p class="reminder-meta">${esc(r.reading)}</p>${r.message ? `<p class="reminder-message">${esc(r.message)}</p>` : '<small class="muted">No reminder prepared yet.</small>'}<small class="muted">Preparation: ${esc(r.preparationStatus)} · Delivery: ${esc(r.deliveryStatus)}${r.preparedAt ? ` · prepared ${esc(new Date(r.preparedAt).toLocaleString())}` : ''}${r.sentAt ? ` · marked sent ${esc(new Date(r.sentAt).toLocaleString())}` : ''}</small></div><div class="reminder-actions">${r.id && r.message ? `<button class="button secondary" data-copy-reminder="${esc(r.id)}">Copy message</button>${r.whatsappUrl ? `<button class="button secondary" data-open-whatsapp="${esc(r.id)}">Open WhatsApp</button>` : '<small class="muted">Add a phone number to enable WhatsApp</small>'}<button class="button secondary" data-mark-sent="${esc(r.id)}" ${r.deliveryStatus==='sent'?'disabled':''}>Mark manually sent</button>` : ''}</div></article>`).join('') : '<div class="empty">None</div>';
-    };
-    try {
-      const data=await api('/api/reminders');
-      state.reminders=[...data.yesterday,...data.older];
-      renderOverdue(data.yesterday,$('#reminders-yesterday'));
-      renderOverdue(data.older,$('#reminders-older'));
-      $('#clear-older-overdue').disabled = data.older.length === 0;
-      $('#reminders-late').innerHTML = data.completedLate.length ? data.completedLate.map(r => `<article class="reminder-row"><div><strong class="reminder-date">Assignment date: ${esc(r.assignmentDate)}</strong><div class="person">${esc(r.memberName)} · Juz ${esc(r.juz)}</div><p class="reminder-meta">${esc(r.reading)}</p><small class="muted">Completed late${r.completedAt ? ` · ${esc(new Date(r.completedAt).toLocaleString())}` : ''}</small></div></article>`).join('') : '<div class="empty">None</div>';
-    } catch(e) { for (const id of ['#reminders-yesterday','#reminders-older','#reminders-late']) $(id).innerHTML=`<div class="empty">${esc(e.message)}</div>`; }
-  }
-  $('#refresh-reminders').addEventListener('click',loadReminders);
-  $('#clear-older-overdue').addEventListener('click',async()=>{
-    const count=$('#reminders-older').querySelectorAll('.reminder-row').length;
-    if(!count)return;
-    if(!confirm(`Archive ${count} older overdue follow-up item${count===1?'':'s'}? Original assignments and completion history will remain in MongoDB.`))return;
-    const button=$('#clear-older-overdue'); button.disabled=true;
-    try {
-      const result=await api('/api/reminders/older/archive',{method:'POST',body:JSON.stringify({})});
-      const message=`Cleared ${result.cleared} older overdue reminder${result.cleared===1?'':'s'} from the follow-up queue. Assignments remain in history.`;
-      $('#older-archive-result').textContent=message; $('#older-archive-result').classList.remove('hidden');
-      await loadReminders(); toast(message);
-    } catch(error) { toast(error.message); button.disabled=false; }
+  $('#personal-links').addEventListener('click',async()=>{try{const d=await api('/api/completion-links',{method:'POST',body:JSON.stringify({date:state.date})});$('#links-list').innerHTML=d.links.map(x=>`<div class="member-row"><div>${esc(x.memberName)} · Juz ${esc(x.juz)}${x.phone?`<small class="muted"> · ${esc(x.phone)}</small>`:''}</div><span><button class="action-button" data-copy-link="${esc(x.link)}">Copy link</button> <button class="action-button" data-link-whatsapp="${esc(x.assignmentId)}">Send WhatsApp</button></span></div>`).join('')||'<div class="empty">No assignments for this date.</div>';modal('links-modal',true);}catch(e){toast(e.message);}});
+  $('#links-list').addEventListener('click',async e=>{
+    const copy=e.target.closest('[data-copy-link]');
+    if(copy){try{await navigator.clipboard.writeText(copy.dataset.copyLink);toast('Personal link copied.');}catch(e){toast('Could not copy link.');}return;}
+    const send=e.target.closest('[data-link-whatsapp]');
+    if(!send)return;
+    send.disabled=true;
+    try{const result=await api(`/api/assignments/${send.dataset.linkWhatsapp}/whatsapp`,{method:'POST',body:JSON.stringify({messageType:'assignment'})});send.textContent=result.alreadySent?'Already sent':'WhatsApp accepted';toast(result.alreadySent?'This assignment message was already sent.':'WhatsApp accepted the assignment message.');}
+    catch(error){send.disabled=false;toast(error.message);}
   });
-  $('#reminders').addEventListener('click',async e=>{const copy=e.target.closest('[data-copy-reminder]');const open=e.target.closest('[data-open-whatsapp]');const markSent=e.target.closest('[data-mark-sent]');const reminderId=copy ? copy.dataset.copyReminder : open?.dataset.openWhatsapp || markSent?.dataset.markSent; const item=state.reminders.find(x=>x.id===reminderId);if(!item)return;
-    try {if(copy){await navigator.clipboard.writeText(item.message);await api(`/api/reminders/${item.id}/action`,{method:'POST',body:JSON.stringify({action:'copied'})});toast('Reminder copied; paste it into WhatsApp when ready.');}
-      if(open){const tab=window.open('about:blank','_blank');await api(`/api/reminders/${item.id}/action`,{method:'POST',body:JSON.stringify({action:'whatsapp_opened'})});if(tab)tab.location=item.whatsappUrl;toast('WhatsApp opened. Review the draft and send it yourself.');}
-      if(markSent && confirm('Only mark this reminder as sent if you already sent it yourself in WhatsApp. This button will not send a message.')){await api(`/api/reminders/${item.id}/action`,{method:'POST',body:JSON.stringify({action:'mark_sent'})});toast('Manual send recorded.');} await loadReminders();
-    }catch(err){toast(err.message);}
+  async function loadFollowUp() {
+    const list=$('#follow-up-list');
+    list.innerHTML='<div class="empty">Loading…</div>';
+    try {
+      const data=await api('/api/follow-up');
+      list.innerHTML=data.members.length ? data.members.map(member=>{
+        const readings=(member.missedReadings||[]).map(reading=>{
+          const dateLabel=new Intl.DateTimeFormat(undefined,{month:'short',day:'numeric',year:'numeric'}).format(new Date(`${reading.date}T12:00:00`));
+          const action=reading.whatsappSent?'<span class="status completed">WhatsApp accepted</span>':`<button class="action-button" data-whatsapp-assignment="${esc(reading.assignmentId)}">Send WhatsApp</button>`;
+          return `<div class="follow-up-reading"><small class="muted">${esc(dateLabel)} · Juz ${esc(reading.juz)}</small>${action}</div>`;
+        }).join('');
+        return `<div class="member-row follow-up-member"><div class="follow-up-member-main"><div class="person"><span class="person-avatar">${esc(member.memberName.slice(0,1).toUpperCase())}</span>${esc(member.memberName)}</div><div class="follow-up-readings">${readings}</div></div></div>`;
+      }).join('') : '<div class="empty">No members to follow up.</div>';
+    } catch(error) { list.innerHTML=`<div class="empty">${esc(error.message)}</div>`; }
+  }
+  $('#refresh-follow-up').addEventListener('click',loadFollowUp);
+  $('#follow-up-list').addEventListener('click',async e=>{
+    const button=e.target.closest('[data-whatsapp-assignment]');
+    if(!button)return;
+    button.disabled=true;
+    try {
+      const result=await api(`/api/assignments/${button.dataset.whatsappAssignment}/whatsapp`,{method:'POST',body:JSON.stringify({messageType:'overdue'})});
+      toast(result.alreadySent?'This overdue follow-up was already sent.':'WhatsApp accepted the overdue follow-up.');
+      await loadFollowUp();
+    } catch(error) { button.disabled=false; toast(error.message); }
   });
   const date = new Date(`${state.date}T12:00:00`); $('#today-label').textContent = new Intl.DateTimeFormat(undefined,{month:'short',day:'numeric',year:'numeric'}).format(date);
-  loadDashboard(); loadMembers(); loadReminders();
+  loadDashboard(); loadMembers(); loadFollowUp();
 })();

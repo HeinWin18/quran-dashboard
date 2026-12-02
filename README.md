@@ -33,9 +33,13 @@ New generated assignments reference portion IDs. Legacy generated records with m
 
 ## Daily review and individual reminders
 
-The app's idempotent background review checks the 10:00 AM cutoff in `REPORTING_TIMEZONE` (default `America/Los_Angeles`). Pending assignments past deadline become overdue; each overdue assignment gets at most one reminder document, protected by a unique assignment index. The reminder API separates yesterday's overdue, older overdue, and completed-late assignments. Preparation status and manual delivery tracking are separate; the app never sends WhatsApp messages. Reports remain attached to their original dated assignment, and later reports become `completed_late`.
+The app's idempotent background review checks the 10:00 AM cutoff in `REPORTING_TIMEZONE` (default `America/Los_Angeles`). Pending assignments past deadline become overdue; each overdue assignment gets at most one reminder document. The dashboard shows one follow-up entry per member, with each missed date/Juz listed beneath their name. Reports remain attached to their original dated assignment, and later reports become `completed_late`.
 
-Members may have an optional E.164 phone number such as `+14155550123`. The dashboard prepares one encouraging message per overdue assignment, lets Basem copy it, or opens a WhatsApp conversation with a prefilled draft. The application does not send messages. Reminder actions record when a message was copied or a conversation opened.
+### WhatsApp Cloud API reminders
+
+Member Links sends an assignment message for the selected pending reading. Members to Follow Up sends an overdue message only for assignments whose status is overdue. Set `WHATSAPP_PHONE_NUMBER_ID` and `WHATSAPP_ACCESS_TOKEN` in the server's `.env`; never commit those values. `WHATSAPP_ASSIGNMENT_TEMPLATE_NAME` defaults to the existing `WHATSAPP_TEMPLATE_NAME` (`quran_reading_reminder`). Set `WHATSAPP_OVERDUE_TEMPLATE_NAME` to a different, separately approved Meta template name for follow-ups. Both templates must use the approved language configured by `WHATSAPP_TEMPLATE_LANGUAGE` (default `en_US`). `WHATSAPP_API_VERSION` defaults to `v27.0`. Sending also requires `PUBLIC_BASE_URL` to be the public HTTPS origin so the personal completion link works on a phone.
+
+The configured approved templates must use named body parameters exactly `member_name`, `juz_number`, `assignment_date`, and `completion_link`. Assignment and overdue text must be approved as distinct templates; the app does not invent or send unapproved wording. Template messages are used outside the 24-hour customer-service window. Meta determines whether a test recipient is permitted for a test number. A successful API response with a message ID is recorded as accepted/sent, not as a delivery receipt. API errors leave that message type unsent so Basem can retry.
 
 ## Tests
 
